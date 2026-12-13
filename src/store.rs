@@ -50,7 +50,7 @@ pub struct DueUrl {
     pub depth: u32,
 }
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Counts {
     pub hosts: HashMap<String, i64>,
     pub urls: HashMap<String, i64>,
@@ -201,6 +201,16 @@ impl Store {
             )?;
             let rows = select.query_map(params![now, limit as i64], |row| row.get(0))?;
             rows.collect()
+        })
+    }
+
+    pub fn earliest_due(&self) -> anyhow::Result<Option<i64>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT min(next_fetch) FROM hosts WHERE state IN ('pending', 'active')",
+                [],
+                |row| row.get(0),
+            )
         })
     }
 

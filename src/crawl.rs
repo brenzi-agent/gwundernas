@@ -27,15 +27,65 @@ const OUTAGE_SECS: i64 = 300;
 const OUTAGE_WAIT_SECS: i64 = 600;
 const CLAIM_BATCH: usize = 1_000;
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+const IDLE_HORIZON_SECS: i64 = 10;
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 const ROBOT_NAME: &str = "gwundernas";
 
 #[derive(Default)]
 pub struct Stats {
+    pub sessions: AtomicU64,
+    pub robots: AtomicU64,
     pub fetched: AtomicU64,
     pub indexed: AtomicU64,
     pub failed: AtomicU64,
+    pub request_ms: AtomicU64,
+    pub response_bytes: AtomicU64,
+    statuses: Mutex<std::collections::BTreeMap<u16, u64>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub sessions: u64,
+    pub robots: u64,
+    pub fetched: u64,
+    pub indexed: u64,
+    pub failed: u64,
+    pub request_ms: u64,
+    pub response_bytes: u64,
+    pub statuses: std::collections::BTreeMap<u16, u64>,
+}
+
+impl Stats {
+    fn add_request_time(&self, started: std::time::Instant) {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.request_ms.fetch_add(elapsed, Ordering::Relaxed);
+    }
+
+    fn add_response(&self, status: u16, bytes: usize) {
+        self.response_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        if let Ok(mut statuses) = self.statuses.lock() {
+            *statuses.entry(status).or_default() += 1;
+        }
+    }
+
+    pub fn totals(&self) -> Totals {
+        Totals {
+            sessions: self.sessions.load(Ordering::Relaxed),
+            robots: self.robots.load(Ordering::Relaxed),
+            fetched: self.fetched.load(Ordering::Relaxed),
+            indexed: self.indexed.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            request_ms: self.request_ms.load(Ordering::Relaxed),
+            response_bytes: self.response_bytes.load(Ordering::Relaxed),
+            statuses: self
+                .statuses
+                .lock()
+                .map(|statuses| statuses.clone())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +105,7 @@ pub struct Crawler {
     schedule: Mutex<Schedule>,
     last_response: AtomicI64,
     parses: tokio::sync::Semaphore,
-    pub stats: Stats,
+    pub stats: Arc<Stats>,
 }
 
 #[derive(Default)]
@@ -229,6 +279,14 @@ fn seconds(duration: Duration) -> i64 {
     duration.as_secs_f64().ceil() as i64
 }
 
+fn next_visit_secs(delay: Duration) -> i64 {
+    if delay.is_zero() {
+        0
+    } else {
+        seconds(delay) + 1
+    }
+}
+
 impl Crawler {
     pub fn new(
         config: Arc<Config>,
@@ -245,7 +303,7 @@ impl Crawler {
             parses: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |cores| cores.get()),
             ),
-            stats: Stats::default(),
+            stats: Arc::default(),
         })
     }
 
@@ -277,7 +335,7 @@ impl Crawler {
     ) -> anyhow::Result<()> {
         while !*stop.borrow() {
             let Some(host) = self.claim()? else {
-                if finish == Finish::WhenIdle && self.claimed_count() == 0 {
+                if finish == Finish::WhenIdle && self.idle()? {
                     return Ok(());
                 }
                 tokio::select! {
@@ -286,6 +344,7 @@ impl Crawler {
                 }
                 continue;
             };
+            self.stats.sessions.fetch_add(1, Ordering::Relaxed);
             let result = self.session(&host, &stop).await;
             self.release(&host);
             if let Err(error) = result {
@@ -343,11 +402,17 @@ impl Crawler {
         }
     }
 
-    fn claimed_count(&self) -> usize {
-        self.schedule
+    fn idle(&self) -> anyhow::Result<bool> {
+        let claimed = self
+            .schedule
             .lock()
             .map(|schedule| schedule.claimed.len())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let soon = self
+            .store
+            .earliest_due()?
+            .is_some_and(|due| due <= now() + IDLE_HORIZON_SECS);
+        Ok(claimed == 0 && !soon)
     }
 
     fn root(&self, host: &str, scheme_index: usize) -> Option<String> {
@@ -423,7 +488,17 @@ impl Crawler {
         let mut links: HashMap<String, u32> = HashMap::new();
         let mut earliest = now() + seconds(delay);
         let mut stop = stop.clone();
-        for due in store.due_urls(host, now(), crawl.session_pages)? {
+        for (position, due) in store
+            .due_urls(host, now(), crawl.session_pages)?
+            .into_iter()
+            .enumerate()
+        {
+            if position > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = stop.changed() => break,
+                }
+            }
             if *stop.borrow() {
                 break;
             }
@@ -438,15 +513,11 @@ impl Crawler {
             if state == HostState::Excluded {
                 break;
             }
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = stop.changed() => break,
-            }
         }
         store.add_host_links(host, &links)?;
         store.schedule_host(
             host,
-            earliest.max(now() + seconds(delay)),
+            earliest.max(now() + next_visit_secs(delay)),
             now() + crawl.recrawl_secs(),
         )?;
         Ok(())
@@ -459,7 +530,11 @@ impl Crawler {
                 let mut response = None;
                 for scheme in &self.config.crawl.schemes {
                     let url = format!("{}://{host}/robots.txt", scheme.as_str());
-                    match self.client.get(&url).send().await {
+                    self.stats.robots.fetch_add(1, Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    let sent = self.client.get(&url).send().await;
+                    self.stats.add_request_time(started);
+                    match sent {
                         Ok(answer) => {
                             response = Some(answer);
                             break;
@@ -477,7 +552,12 @@ impl Crawler {
                 }
                 let text = if status.is_success() {
                     match read_capped(response, ROBOTS_MAX_BYTES).await {
-                        Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+                        Ok(body) => {
+                            self.stats
+                                .response_bytes
+                                .fetch_add(body.len() as u64, Ordering::Relaxed);
+                            String::from_utf8_lossy(&body).into_owned()
+                        }
                         Err(error) => {
                             tracing::debug!(host, "robots.txt body failed: {error}");
                             return Ok(Robots::Unavailable);
@@ -718,6 +798,13 @@ impl Crawler {
     }
 
     async fn fetch(&self, url: &str) -> anyhow::Result<Fetched> {
+        let started = std::time::Instant::now();
+        let fetched = self.fetch_page(url).await;
+        self.stats.add_request_time(started);
+        fetched
+    }
+
+    async fn fetch_page(&self, url: &str) -> anyhow::Result<Fetched> {
         let response = match self
             .client
             .get(url)
@@ -745,6 +832,7 @@ impl Crawler {
             .as_deref()
             .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"));
         if !response.status().is_success() || !html {
+            self.stats.add_response(status, 0);
             return Ok(Fetched::Refused {
                 url: response.url().clone(),
                 status,
@@ -760,12 +848,15 @@ impl Crawler {
             .collect();
         let final_url = response.url().clone();
         match read_capped(response, self.config.crawl.max_page_bytes).await {
-            Ok(body) => Ok(Fetched::Page {
-                url: final_url,
-                status,
-                html: page::decode(&body, content_type.as_deref()),
-                robots,
-            }),
+            Ok(body) => {
+                self.stats.add_response(status, body.len());
+                Ok(Fetched::Page {
+                    url: final_url,
+                    status,
+                    html: page::decode(&body, content_type.as_deref()),
+                    robots,
+                })
+            }
             Err(error) => {
                 tracing::debug!(url, "body failed: {error}");
                 Ok(Fetched::Unreachable)
