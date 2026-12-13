@@ -11,7 +11,8 @@ use tokio::sync::{mpsc, watch};
 
 use gwundernas::api::{Api, router};
 use gwundernas::config::{AddressFamily, Config, Scheme};
-use gwundernas::crawl::{Crawler, Finish, now};
+use gwundernas::crawl::{Crawler, Fetcher, Finish, now};
+use gwundernas::deep::DeepSearch;
 use gwundernas::index::{SearchIndex, run_indexer};
 use gwundernas::store::{HostState, Store, UrlState};
 
@@ -22,7 +23,11 @@ const GERMAN: &str = "Das Museum zeigt, wie die Gletscher die Täler der Alpen w
 #[derive(Default)]
 struct Site {
     requests: Mutex<Vec<(String, String, Instant)>>,
-    gone: AtomicBool,
+    variant: Mutex<&'static str>,
+}
+
+fn change(site: &Site, variant: &'static str) {
+    *site.variant.lock().unwrap() = variant;
 }
 
 type Shared = Arc<Site>;
@@ -48,7 +53,9 @@ async fn museum(
         .lock()
         .unwrap()
         .push((path.clone(), agent, Instant::now()));
+    let variant = *site.variant.lock().unwrap();
     match path.as_str() {
+        "robots.txt" if variant == "robots busy" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         "robots.txt" => (
             [(header::CONTENT_TYPE, "text/plain")],
             "User-agent: *\nDisallow: /private\n",
@@ -61,14 +68,53 @@ async fn museum(
                    <a href="/private/x">private</a> <a href="/fr">fr</a> <a href="https://external.example/">external</a>"#
             ),
         ),
-        "a" if site.gone.load(Ordering::Relaxed) => StatusCode::NOT_FOUND.into_response(),
         "fr" => html("Musée", &format!("<p>{FRENCH}</p>")),
-        "a" | "b" | "c" | "d" | "private/x" => html(
-            &format!("Room {path}"),
-            &format!("<p>Exhibit {path}word. {ENGLISH}</p>"),
-        ),
+        "a" => match variant {
+            "gone" => StatusCode::NOT_FOUND.into_response(),
+            "busy" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "120")],
+                "busy",
+            )
+                .into_response(),
+            "slow" => {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                room(&path)
+            }
+            "hidden" => ([("x-robots-tag", "noindex")], room(&path)).into_response(),
+            "binary" => (
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                "Exhibit aword binary",
+            )
+                .into_response(),
+            "moved" => {
+                let host = headers
+                    .get(header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .replace("127.0.0.1", "localhost");
+                Redirect::temporary(&format!("http://{host}/b")).into_response()
+            }
+            "long" => html(
+                "Room a",
+                &format!(
+                    "<p>Exhibit aword. {}</p><p>{}</p>",
+                    "Filler text without the word. ".repeat(200),
+                    "aword tailword ".repeat(20)
+                ),
+            ),
+            _ => room(&path),
+        },
+        "b" | "c" | "d" | "private/x" => room(&path),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+fn room(path: &str) -> Response {
+    html(
+        &format!("Room {path}"),
+        &format!("<p>Exhibit {path}word. {ENGLISH}</p>"),
+    )
 }
 
 async fn serve(app: Router) -> String {
@@ -139,7 +185,7 @@ async fn crawl(config: Config, hosts: &[&str]) -> Crawl {
     .await
     .expect("crawl finishes")
     .unwrap();
-    let stats = Arc::clone(&crawler.stats);
+    let stats = Arc::clone(&crawler.fetcher.stats);
     drop(crawler);
     indexer.await.unwrap().unwrap();
     Crawl {
@@ -271,7 +317,7 @@ async fn removes_pages_that_disappear() {
     }
     first.store.postpone_host(&host, 0).unwrap();
     drop(first);
-    site.gone.store(true, Ordering::Relaxed);
+    change(&site, "gone");
     let second = crawl(config(data.path(), 50), &[]).await;
     assert_eq!(second.index.documents(), 4);
     assert!(
@@ -433,6 +479,7 @@ async fn serves_the_api_behind_a_token() {
         store: crawl.store,
         token: Some("secret".into()),
         stats: Arc::default(),
+        deep: None,
     }))
     .await;
     let client = reqwest::Client::new();
@@ -630,11 +677,13 @@ async fn exposes_crawl_and_search_metrics() {
         store: Arc::clone(&crawl.store),
         token: None,
         stats: Arc::clone(&search),
+        deep: None,
     }))
     .await;
     let metrics = serve(gwundernas::metrics::router(gwundernas::metrics::Metrics {
         crawl: crawl.stats,
         search,
+        deep: Arc::default(),
         index: crawl.index,
         counts,
     }))
@@ -663,4 +712,394 @@ async fn exposes_crawl_and_search_metrics() {
     assert_eq!(value("gwundernas_documents"), 5.0);
     assert_eq!(value("gwundernas_hosts{state=\"active\"}"), 1.0);
     assert_eq!(value("gwundernas_searches_total"), 1.0);
+}
+
+#[derive(Default)]
+struct Reranker {
+    requests: Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+async fn reranker(delay: Duration, status: StatusCode) -> (String, Arc<Reranker>) {
+    let log: Arc<Reranker> = Arc::default();
+    let app = Router::new()
+        .route(
+            "/v1/rerank",
+            axum::routing::post(
+                move |State(log): State<Arc<Reranker>>,
+                      headers: HeaderMap,
+                      axum::Json(request): axum::Json<serde_json::Value>| async move {
+                    let authorization = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    log.requests
+                        .lock()
+                        .unwrap()
+                        .push((authorization, request.clone()));
+                    tokio::time::sleep(delay).await;
+                    let documents = request["documents"].as_array().cloned().unwrap_or_default();
+                    let results: Vec<serde_json::Value> = documents
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| {
+                            serde_json::json!({"index": index, "relevance_score": index as f64})
+                        })
+                        .collect();
+                    (status, axum::Json(serde_json::json!({"results": results})))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&log));
+    (format!("http://{}/v1/rerank", serve(app).await), log)
+}
+
+fn deep_search(config: &Config, crawl: &Crawl, rerank_url: &str) -> DeepSearch {
+    let mut config = config.clone();
+    config.rerank.url = Some(rerank_url.parse().unwrap());
+    let fetcher =
+        Arc::new(Fetcher::new(Arc::new(config.clone()), Arc::clone(&crawl.store)).unwrap());
+    DeepSearch::new(&config, Arc::clone(&crawl.index), fetcher)
+        .unwrap()
+        .unwrap()
+}
+
+fn urls(results: &[gwundernas::index::SearchResult]) -> Vec<String> {
+    results.iter().map(|result| result.url.clone()).collect()
+}
+
+fn requested_now(site: &Site) -> Vec<String> {
+    site.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, _, _)| path.clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_orders_by_the_reranker() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    let key = data.path().join("model-key");
+    std::fs::write(&key, "model secret\n").unwrap();
+    config.rerank.api_key_file = Some(key);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let keyword = urls(&crawl.index.search("exhibit", None, 1).unwrap());
+    assert_eq!(keyword.len(), 2);
+    let (url, log) = reranker(Duration::ZERO, StatusCode::OK).await;
+    let deep = deep_search(&config, &crawl, &url);
+    let results = deep.search("exhibit", None).await.unwrap();
+    assert_eq!(
+        urls(&results),
+        keyword.iter().rev().cloned().collect::<Vec<_>>()
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| r.content.to_lowercase().contains("exhibit")),
+        "{results:?}"
+    );
+    let requests = log.requests.lock().unwrap();
+    let (authorization, request) = &requests[0];
+    assert_eq!(authorization, "Bearer model secret");
+    assert_eq!(request["model"], "rerank");
+    assert_eq!(request["query"], "exhibit");
+    assert_eq!(request["top_n"], 2);
+    let documents = request["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 2);
+    assert!(
+        documents
+            .iter()
+            .all(|document| document.as_str().unwrap().starts_with("Room ")),
+        "{documents:?}"
+    );
+    assert_eq!(deep.stats.fetches.load(Ordering::Relaxed), 1);
+    assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 1);
+    assert_eq!(deep.stats.rerank_failures.load(Ordering::Relaxed), 0);
+    assert_eq!(deep.stats.search.searches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_drops_vanished_pages_and_pages_that_opt_out() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+    let deep = deep_search(&config, &crawl, &url);
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    change(&site, "gone");
+    assert!(deep.search("aword", None).await.unwrap().is_empty());
+    change(&site, "hidden");
+    assert!(deep.search("aword", None).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_keeps_the_stored_excerpt_of_pages_without_fresh_text() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let stored = crawl.index.search("aword", None, 1).unwrap()[0]
+        .content
+        .clone();
+    let (url, log) = reranker(Duration::ZERO, StatusCode::OK).await;
+    let deep = deep_search(&config, &crawl, &url);
+    for variant in ["binary", "moved"] {
+        change(&site, variant);
+        let results = deep.search("aword", None).await.unwrap();
+        assert_eq!(results.len(), 1, "{variant}");
+        assert_eq!(results[0].content, stored, "{variant}");
+    }
+    assert_eq!(deep.stats.fetch_failures.load(Ordering::Relaxed), 2);
+    let requests = log.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|(_, request)| !request.to_string().contains("binary")),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_reads_at_most_the_page_limit() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    change(&site, "long");
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+    let unlimited = deep_search(&config, &crawl, &url);
+    let results = unlimited.search("aword", None).await.unwrap();
+    assert!(results[0].content.contains("tailword"), "{results:?}");
+    config.crawl.max_page_bytes = 2_000;
+    let limited = deep_search(&config, &crawl, &url);
+    let results = limited.search("aword", None).await.unwrap();
+    assert!(!results[0].content.contains("tailword"), "{results:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_obeys_robots_txt_and_the_request_interval() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+    let before = requested_now(&site).len();
+
+    crawl
+        .store
+        .set_robots(&host, "User-agent: *\nDisallow: /a\n", now())
+        .unwrap();
+    let deep = deep_search(&config, &crawl, &url);
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(requested_now(&site).len(), before);
+    assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 1);
+
+    crawl
+        .store
+        .set_robots(&host, "User-agent: *\nAllow: /\n", now())
+        .unwrap();
+    config.crawl.host_delay_secs = 30.0;
+    let deep = deep_search(&config, &crawl, &url);
+    assert_eq!(deep.search("exhibit", None).await.unwrap().len(), 2);
+    assert_eq!(deep.search("exhibit", None).await.unwrap().len(), 2);
+    assert_eq!(
+        requested_now(&site).len(),
+        before + 1,
+        "{:?}",
+        requested_now(&site)
+    );
+    assert_eq!(deep.stats.fetches.load(Ordering::Relaxed), 1);
+    assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_skips_a_host_in_back_off() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+
+    change(&site, "busy");
+    let deep = deep_search(&config, &crawl, &url);
+    let before = requested_now(&site).len();
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(requested_now(&site).len(), before + 1);
+    assert_eq!(deep.stats.fetch_failures.load(Ordering::Relaxed), 1);
+    assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 1);
+
+    change(&site, "robots busy");
+    crawl
+        .store
+        .set_robots(&host, "User-agent: *\nAllow: /\n", 0)
+        .unwrap();
+    let deep = deep_search(&config, &crawl, &url);
+    let before = requested_now(&site).len();
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(requested_now(&site)[before..], ["robots.txt"]);
+    assert_eq!(deep.stats.fetches.load(Ordering::Relaxed), 0);
+    assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawler_waits_for_a_back_off_met_by_deep_search() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    let first = crawl(config.clone(), &[host.as_str()]).await;
+    recrawl_now(&first.store, &host, &["", "a", "b", "c", "d"]).await;
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+    config.rerank.url = Some(url.parse().unwrap());
+    let config = Arc::new(config);
+    let (operations, received) = mpsc::channel(16);
+    let indexer = tokio::spawn(run_indexer(
+        Arc::clone(&first.index),
+        first.index.writer(16).unwrap(),
+        received,
+        Duration::from_secs(1),
+    ));
+    let crawler =
+        Arc::new(Crawler::new(Arc::clone(&config), Arc::clone(&first.store), operations).unwrap());
+    let deep = DeepSearch::new(
+        &config,
+        Arc::clone(&first.index),
+        Arc::clone(&crawler.fetcher),
+    )
+    .unwrap()
+    .unwrap();
+
+    change(&site, "busy");
+    deep.search("aword", None).await.unwrap();
+    let before = requested_now(&site).len();
+    let (_stop, stopped) = watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        Arc::clone(&crawler).run(stopped, Finish::WhenIdle),
+    )
+    .await
+    .expect("crawl finishes")
+    .unwrap();
+    assert_eq!(requested_now(&site).len(), before);
+    let row = first.store.host(&host).unwrap().unwrap();
+    assert!(row.next_fetch >= now() + 100, "{row:?}");
+    drop(deep);
+    drop(crawler);
+    indexer.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_answers_in_time_when_a_site_is_slow() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let stored = crawl.index.search("aword", None, 1).unwrap()[0]
+        .content
+        .clone();
+    change(&site, "slow");
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+    let deep = deep_search(&config, &crawl, &url);
+    let started = Instant::now();
+    let results = deep.search("aword", None).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(2400) && elapsed < Duration::from_millis(3500),
+        "{elapsed:?}"
+    );
+    assert_eq!(results[0].content, stored);
+    assert_eq!(deep.stats.fetch_failures.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_keeps_keyword_order_when_the_reranker_is_late_or_fails() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let keyword = urls(&crawl.index.search("exhibit", None, 1).unwrap());
+
+    let (url, _) = reranker(Duration::ZERO, StatusCode::INTERNAL_SERVER_ERROR).await;
+    let deep = deep_search(&config, &crawl, &url);
+    assert_eq!(urls(&deep.search("exhibit", None).await.unwrap()), keyword);
+    assert_eq!(deep.stats.rerank_failures.load(Ordering::Relaxed), 1);
+
+    config.rerank.deadline_ms = 1000;
+    let (url, _) = reranker(Duration::from_secs(5), StatusCode::OK).await;
+    let deep = deep_search(&config, &crawl, &url);
+    let started = Instant::now();
+    let results = deep.search("exhibit", None).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1800),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(urls(&results), keyword);
+    assert_eq!(deep.stats.rerank_failures.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_deep_search_through_the_api() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let keyword = urls(&crawl.index.search("exhibit", None, 1).unwrap());
+    let (url, log) = reranker(Duration::ZERO, StatusCode::OK).await;
+    let deep = Arc::new(deep_search(&config, &crawl, &url));
+    let api = |deep: Option<Arc<DeepSearch>>| {
+        router(Api {
+            index: Arc::clone(&crawl.index),
+            store: Arc::clone(&crawl.store),
+            token: None,
+            stats: Arc::default(),
+            deep,
+        })
+    };
+    let with = serve(api(Some(deep))).await;
+    let without = serve(api(None)).await;
+    let found = |address: String, query: &'static str| async move {
+        let response = reqwest::get(format!("http://{address}/search?q=exhibit{query}"))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let urls: Vec<String> = body["results"]
+            .as_array()
+            .map(|results| {
+                results
+                    .iter()
+                    .map(|result| result["url"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        (status, urls)
+    };
+    let reversed: Vec<String> = keyword.iter().rev().cloned().collect();
+    assert_eq!(
+        found(with.clone(), "&mode=deep").await,
+        (StatusCode::OK, reversed)
+    );
+    assert_eq!(
+        found(with.clone(), "&mode=deep&page=2").await,
+        (StatusCode::OK, Vec::new())
+    );
+    assert_eq!(
+        found(with.clone(), "").await,
+        (StatusCode::OK, keyword.clone())
+    );
+    assert_eq!(
+        found(with.clone(), "&mode=other").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        found(without.clone(), "&mode=deep").await,
+        (StatusCode::OK, keyword.clone())
+    );
+    assert_eq!(log.requests.lock().unwrap().len(), 1);
 }

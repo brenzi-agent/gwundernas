@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION};
@@ -8,6 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::deep::DeepSearch;
 use crate::index::{SearchIndex, SearchResult};
 use crate::page::Language;
 use crate::store::{Counts, Store};
@@ -18,12 +20,29 @@ pub struct Api {
     pub store: Arc<Store>,
     pub token: Option<String>,
     pub stats: Arc<SearchStats>,
+    pub deep: Option<Arc<DeepSearch>>,
 }
 
 #[derive(Debug, Default)]
 pub struct SearchStats {
-    pub searches: std::sync::atomic::AtomicU64,
-    pub search_ms: std::sync::atomic::AtomicU64,
+    pub searches: AtomicU64,
+    pub search_ms: AtomicU64,
+}
+
+impl SearchStats {
+    pub fn record(&self, started: std::time::Instant) {
+        self.searches.fetch_add(1, Ordering::Relaxed);
+        self.search_ms
+            .fetch_add(crate::elapsed_ms(started), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    #[default]
+    Keyword,
+    Deep,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +51,8 @@ struct SearchParams {
     q: String,
     page: Option<usize>,
     lang: Option<String>,
+    #[serde(default)]
+    mode: Mode,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,20 +124,21 @@ async fn search(
 ) -> Result<Json<SearchResponse>, Failure> {
     let language = params.lang.as_deref().and_then(Language::from_code);
     let page = params.page.unwrap_or(1);
-    let query = params.q.clone();
-    let stats = Arc::clone(&api.stats);
-    let started = std::time::Instant::now();
-    let results = tokio::task::spawn_blocking(move || api.index.search(&query, language, page))
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    stats
-        .searches
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    stats
-        .search_ms
-        .fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+    let results = match (params.mode, &api.deep) {
+        (Mode::Deep, Some(_)) if page > 1 => Vec::new(),
+        (Mode::Deep, Some(deep)) => deep.search(&params.q, language).await.map_err(internal)?,
+        _ => {
+            let query = params.q.clone();
+            let started = std::time::Instant::now();
+            let index = Arc::clone(&api.index);
+            let results = tokio::task::spawn_blocking(move || index.search(&query, language, page))
+                .await
+                .map_err(internal)?
+                .map_err(internal)?;
+            api.stats.record(started);
+            results
+        }
+    };
     Ok(Json(SearchResponse {
         query: params.q,
         results,

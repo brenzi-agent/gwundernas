@@ -896,6 +896,7 @@ dependencies = [
  "ego-tree",
  "encoding_rs",
  "flate2",
+ "futures-util",
  "reqwest",
  "rusqlite",
  "scraper",
@@ -2988,6 +2989,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

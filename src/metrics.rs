@@ -12,6 +12,7 @@ use axum::routing::get;
 
 use crate::api::SearchStats;
 use crate::crawl::{Stats, Totals};
+use crate::deep::DeepStats;
 use crate::index::SearchIndex;
 use crate::store::{Counts, Store};
 
@@ -19,6 +20,7 @@ use crate::store::{Counts, Store};
 pub struct Metrics {
     pub crawl: Arc<Stats>,
     pub search: Arc<SearchStats>,
+    pub deep: Arc<DeepStats>,
     pub index: Arc<SearchIndex>,
     pub counts: Arc<RwLock<Option<Counts>>>,
 }
@@ -134,7 +136,40 @@ impl Metrics {
                 self.search.search_ms.load(Ordering::Relaxed) as f64 / 1000.0,
             ),
         ];
-        for (name, help, total) in counters {
+        let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed) as f64;
+        let deep_counters = [
+            (
+                "gwundernas_deep_searches_total",
+                "Deep searches answered.",
+                load(&self.deep.search.searches),
+            ),
+            (
+                "gwundernas_deep_search_seconds_total",
+                "Time spent answering deep searches.",
+                load(&self.deep.search.search_ms) / 1000.0,
+            ),
+            (
+                "gwundernas_live_fetches_total",
+                "Page requests of deep searches.",
+                load(&self.deep.fetches),
+            ),
+            (
+                "gwundernas_live_fetch_skips_total",
+                "Results of deep searches not fetched again, because of robots.txt or the site's request interval or back-off.",
+                load(&self.deep.skips),
+            ),
+            (
+                "gwundernas_live_fetch_failures_total",
+                "Results of deep searches whose page gave no text in time.",
+                load(&self.deep.fetch_failures),
+            ),
+            (
+                "gwundernas_rerank_failures_total",
+                "Deep searches answered in keyword order, because the reranker failed or was late.",
+                load(&self.deep.rerank_failures),
+            ),
+        ];
+        for (name, help, total) in counters.into_iter().chain(deep_counters) {
             family(&mut out, name, "counter", help);
             value(&mut out, name, "", total);
         }
@@ -190,17 +225,31 @@ mod tests {
         let metrics = Metrics {
             crawl: Arc::new(Stats::default()),
             search: Arc::new(SearchStats::default()),
+            deep: Arc::new(DeepStats::default()),
             index: Arc::new(SearchIndex::in_memory().unwrap()),
             counts: Arc::new(RwLock::new(Some(counts))),
         };
         metrics.search.searches.store(2, Ordering::Relaxed);
         metrics.search.search_ms.store(1500, Ordering::Relaxed);
+        metrics.deep.search.searches.store(3, Ordering::Relaxed);
+        metrics.deep.search.search_ms.store(2500, Ordering::Relaxed);
+        metrics.deep.fetches.store(40, Ordering::Relaxed);
+        metrics.deep.skips.store(20, Ordering::Relaxed);
+        metrics.deep.fetch_failures.store(5, Ordering::Relaxed);
+        metrics.deep.rerank_failures.store(1, Ordering::Relaxed);
         let text = metrics.render();
         for line in [
             "# TYPE gwundernas_page_requests_total counter",
             "gwundernas_page_requests_total 0",
             "gwundernas_searches_total 2",
             "gwundernas_search_seconds_total 1.5",
+            "# TYPE gwundernas_deep_searches_total counter",
+            "gwundernas_deep_searches_total 3",
+            "gwundernas_deep_search_seconds_total 2.5",
+            "gwundernas_live_fetches_total 40",
+            "gwundernas_live_fetch_skips_total 20",
+            "gwundernas_live_fetch_failures_total 5",
+            "gwundernas_rerank_failures_total 1",
             "gwundernas_documents 0",
             "gwundernas_hosts{state=\"active\"} 3",
             "gwundernas_hosts{state=\"pending\"} 7",

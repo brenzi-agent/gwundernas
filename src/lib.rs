@@ -1,11 +1,16 @@
 pub mod api;
 pub mod config;
 pub mod crawl;
+pub mod deep;
 pub mod index;
 pub mod metrics;
 pub mod page;
 pub mod seed;
 pub mod store;
+
+pub fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 pub fn normalize_hosts(inputs: &[String]) -> anyhow::Result<Vec<String>> {
     inputs

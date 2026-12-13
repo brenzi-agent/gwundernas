@@ -92,9 +92,12 @@ loop:
   delay = max(config.host_delay, robots crawl-delay capped at 60 s)
   if host has no URL: queue root of the first scheme
   for up to session_pages URLs of host, lowest depth first, next_fetch <= now:
-    from the second URL on: wait delay, or stop
     if robots disallows url: Skipped; continue
+    turn = the host's turn
+    turn more than delay away: next session at the turn; end the session
+    claim the turn; wait for it, or stop
     response = GET url, through the resolver that returns public addresses of address_family only
+    the host's turn = delay after the response, or the end of a back-off
     page = parse(response), on a blocking thread, at most one parse per CPU
     apply URL and host transitions
     queue same-host links while the host has fewer than pages_per_host URLs and depth < max_depth
@@ -104,6 +107,8 @@ loop:
 on any error of a session: next session of the host after 1 h
 when the indexer stops: the host is postponed, all workers stop, and the process exits with an error
 ```
+
+Turns of hosts are kept in memory and shared by the crawler and deep search (section 7a); they pace page requests, while a stale robots.txt is fetched before a turn is claimed. A claimed turn holds the host until its request ends; a request that deep search abandons at its deadline holds the host for `timeout_secs` and the delay after the claim. 429 or 503 of a page set the turn to the end of its back-off, and 429 or 5xx of robots.txt to 1 h later.
 
 ## 3. Flows
 
@@ -209,7 +214,8 @@ Size, measured on synthetic data: about 260 bytes per URL row and 740 bytes per 
 | `store.rs` | SQLite schema and the transitions of section 2 |
 | `seed.rs` | reading the first `top` hosts of a host ranks file, from a path or URL, gzip |
 | `page.rs` | HTML parsing: title, meta description, robots directives of the meta tag and every `X-Robots-Tag` header, canonical, `hreflang` alternates, links, text, declared character set, language |
-| `crawl.rs` | HTTP client, address policy, robots.txt, batch claims, workers, sessions |
+| `crawl.rs` | HTTP client, address policy, robots.txt, turns of hosts, page fetch and parse shared with deep search, batch claims, workers, sessions |
+| `deep.rs` | deep search: live fetch, passages, reranker request (section 7a) |
 | `index.rs` | schema, indexer task, search |
 | `api.rs` | HTTP routes, token check |
 | `metrics.rs` | Prometheus text format, counts refreshed every 5 minutes |
@@ -269,10 +275,67 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 
 The crawl tests run against local HTTP servers started by the test, with `allow_private_addresses = true`, except the test of that rule.
 
+## 7a. Deep search (step 3)
+
+`GET /search?q=<query>&mode=deep&lang=<...>` answers up to `rerank.candidates` results on page 1; a later page is empty. `mode` is `keyword`, the default, or `deep`; another value is refused with 400.
+
+```
+deep(query), within rerank.deadline_ms:
+  candidates = keyword search, the first `rerank.candidates` results after the per-host limit
+  for each candidate, in parallel, within rerank.fetch_timeout_ms:
+    skip the fetch while the host's turn has not come (section 2),
+      or its robots.txt, refreshed after 24 h, disallows the page
+    claim the host's turn; GET the page through the crawler's fetcher:
+      address policy, max_page_bytes, HTML only, back-off on 429 and 503
+    404 or 410, or noindex of meta robots or X-Robots-Tag: drop the candidate
+    HTML of the same host with text, parsed within the crawler's parse limit:
+      passage = the window of rerank.passage_chars with the most query words at word starts
+    otherwise: passage = stored excerpt
+  POST rerank.url {model, query, documents: [first 200 characters of the title, "\n", passage], top_n}
+    within what remains of the deadline
+  results ordered by relevance_score; content = the 300-character window with the most query words
+  reranker failed or late: candidates in keyword order, with their passages
+```
+
+Without `rerank.url`, `mode=deep` answers as a keyword search.
+
+A bidirectional reranker on llama.cpp ranks a document only within one batch; the deployment runs it with `--ubatch-size` and `--batch-size` of at least 2048.
+
+Agents over MCP reach deep search through SearXNG: `!gwai <query>` asks the engine `gwundernas-ai` alone, after an ordinary search.
+
+Configuration:
+
+```toml
+[rerank]
+# url = "https://<host>/v1/rerank"
+model = "rerank"
+# api_key_file = "/run/secrets/model-key"
+candidates = 20
+passage_chars = 1200
+fetch_timeout_ms = 2500
+deadline_ms = 4500
+```
+
+Metrics: `gwundernas_deep_searches_total`, `gwundernas_deep_search_seconds_total`, `gwundernas_live_fetches_total`, `gwundernas_live_fetch_skips_total`, `gwundernas_live_fetch_failures_total`, `gwundernas_rerank_failures_total`. Live fetches also count in the crawler's request, failure, response and status metrics.
+
+SearXNG reaches deep search as the engine `gwundernas-ai`, `disabled: true`, shortcut `gwai`, `paging: false`, timeout 5 s; a shortcut selects an engine also when it is disabled.
+
+Tests:
+
+| rule | test |
+|---|---|
+| order | `crawl::deep_search_orders_by_the_reranker`: order, request body, key, one request to a host at a time |
+| R5 | `crawl::deep_search_drops_vanished_pages_and_pages_that_opt_out`: 404, `X-Robots-Tag: noindex` |
+| R7 | `crawl::deep_search_obeys_robots_txt_and_the_request_interval`; `crawl::deep_search_skips_a_host_in_back_off`: 429 of a page, 503 of robots.txt; `crawl::crawler_waits_for_a_back_off_met_by_deep_search`: one turns map for both; `crawl::deep_search_reads_at_most_the_page_limit`; `crawl::deep_search_keeps_the_stored_excerpt_of_pages_without_fresh_text`: not HTML, redirect to another host |
+| R2 | `crawl::deep_search_answers_in_time_when_a_site_is_slow`; `crawl::deep_search_keeps_keyword_order_when_the_reranker_is_late_or_fails` |
+| API | `crawl::serves_deep_search_through_the_api`: JSON shape, page 2, `mode` values, without a reranker |
+| metrics | `metrics::renders_the_text_format` |
+| passage | `deep::passage_*`: richest window, end of text, case where lowercase changes lengths, word starts, multibyte text |
+
 ## 8. Order of work
 
 1. This pull request: the specification and the first version: seed, crawl, index, search, API, container image, CI. No language model, no live fetch, no site layer.
 2. Deployment in the owner's infrastructure repository, and SearXNG's engine `gwundernas`.
-3. Live fetch and reranking with a resident language model, for agents over MCP and an opt-in engine `gwundernas-ai`.
+3. Live fetch and reranking with a resident reranking model, for agents over MCP and an opt-in engine `gwundernas-ai` (section 7a). Query rewriting with a language model follows if reranked results need it.
 4. Own link graph ranking from `host_links`, and crawling of hosts it discovers.
 5. Site layer.
