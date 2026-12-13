@@ -30,13 +30,13 @@ Every search of the owner and of the agents depends on the large search engines,
 ## 5. Principles and rules
 
 - R1 (U1, U2, U3). The own index is one more engine of SearXNG; the existing engines stay and are asked on every search, as today.
-- R2 (U2, U7). The query service answers within 5 seconds; without a loaded model it answers from the keyword index alone.
+- R2 (U1, U2, U7). A search in the browser is answered from the keyword index within 2 seconds. Language-model steps run only for agents over MCP and for an engine the owner chooses explicitly, within 5 seconds in total; without a loaded model the keyword index answers alone.
 - R11 (U7). Language models are optional: they rewrite queries, reorder results and describe sites; every function has a path without them.
 - R3 (U2, U6). Only models that stay loaded on the index host take part in a query.
 - R4 (U1, U2). Everything new runs on one host, the index host; SearXNG stays where it runs.
 - R5 (U1, U2). The index keeps a title and a short excerpt of each page, not its text; the best pages are fetched at query time.
 - R6 (U4). The index covers the 500,000 best-ranked English and German sites, a few hundred pages each, and every site the owner or an agent adds.
-- R7 (U5). The crawler has its own name, obeys robots.txt, limits its requests per site, and crawls without a proxy.
+- R7 (U5). The crawler has its own name, obeys robots.txt, limits its requests per site, and connects over IPv4 only.
 - R8 (U6). Crawling, parsing and indexing run within a limit of CPU and memory; work on the GPU yields to interactive use.
 - R9 (U1, U2). The ranking of sites starts from a list of hosts downloaded once; no other service is needed to run the index.
 - R10. The new components are written in Rust.

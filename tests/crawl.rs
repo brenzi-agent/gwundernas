@@ -1,0 +1,603 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::get;
+use tokio::sync::{mpsc, watch};
+
+use gwundernas::api::{Api, router};
+use gwundernas::config::{AddressFamily, Config, Scheme};
+use gwundernas::crawl::{Crawler, Finish, now};
+use gwundernas::index::{SearchIndex, run_indexer};
+use gwundernas::store::{HostState, Store, UrlState};
+
+const ENGLISH: &str = "The museum shows how glaciers formed the valleys of the Alps over many thousands of years, with maps, photographs and stones.";
+const FRENCH: &str = "Le musée montre comment les glaciers ont formé les vallées des Alpes pendant des milliers d'années, avec des cartes et des photographies.";
+const GERMAN: &str = "Das Museum zeigt, wie die Gletscher die Täler der Alpen während vieler tausend Jahre geformt haben, mit Karten, Fotografien und Steinen.";
+
+#[derive(Default)]
+struct Site {
+    requests: Mutex<Vec<(String, String, Instant)>>,
+    gone: AtomicBool,
+}
+
+type Shared = Arc<Site>;
+
+fn html(title: &str, body: &str) -> Response {
+    Html(format!(
+        "<html><head><title>{title}</title></head><body>{body}</body></html>"
+    ))
+    .into_response()
+}
+
+async fn museum(
+    State(site): State<Shared>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    site.requests
+        .lock()
+        .unwrap()
+        .push((path.clone(), agent, Instant::now()));
+    match path.as_str() {
+        "robots.txt" => (
+            [(header::CONTENT_TYPE, "text/plain")],
+            "User-agent: *\nDisallow: /private\n",
+        )
+            .into_response(),
+        "" => html(
+            "Glacier museum",
+            &format!(
+                r#"<p>{ENGLISH}</p><a href="/a">a</a> <a href="/b">b</a> <a href="/c">c</a> <a href="/d">d</a>
+                   <a href="/private/x">private</a> <a href="/fr">fr</a> <a href="https://external.example/">external</a>"#
+            ),
+        ),
+        "a" if site.gone.load(Ordering::Relaxed) => StatusCode::NOT_FOUND.into_response(),
+        "fr" => html("Musée", &format!("<p>{FRENCH}</p>")),
+        "a" | "b" | "c" | "d" | "private/x" => html(
+            &format!("Room {path}"),
+            &format!("<p>Exhibit {path}word. {ENGLISH}</p>"),
+        ),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    host
+}
+
+async fn museum_site() -> (String, Shared) {
+    let site: Shared = Arc::default();
+    let app = Router::new()
+        .route(
+            "/",
+            get(|state, headers| museum(state, headers, Path(String::new()))),
+        )
+        .route("/{*path}", get(museum))
+        .with_state(Arc::clone(&site));
+    (serve(app).await, site)
+}
+
+fn config(data_dir: &std::path::Path, pages_per_host: u32) -> Config {
+    let mut config = Config {
+        data_dir: data_dir.to_path_buf(),
+        ..Config::default()
+    };
+    config.crawl.workers = 2;
+    config.crawl.host_delay_secs = 0.0;
+    config.crawl.pages_per_host = pages_per_host;
+    config.crawl.schemes = vec![Scheme::Http];
+    config.crawl.timeout_secs = 5;
+    config.crawl.allow_private_addresses = true;
+    config
+}
+
+struct Crawl {
+    index: Arc<SearchIndex>,
+    store: Arc<Store>,
+}
+
+async fn crawl(config: Config, hosts: &[&str]) -> Crawl {
+    let config = Arc::new(config);
+    let store = Arc::new(Store::open(&config.state_path()).unwrap());
+    store
+        .add_hosts(
+            &hosts
+                .iter()
+                .map(|host| host.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let index = Arc::new(SearchIndex::open(&config.index_path()).unwrap());
+    let (operations, received) = mpsc::channel(16);
+    let indexer = tokio::spawn(run_indexer(
+        Arc::clone(&index),
+        index.writer(16).unwrap(),
+        received,
+        Duration::from_secs(1),
+    ));
+    let crawler =
+        Arc::new(Crawler::new(Arc::clone(&config), Arc::clone(&store), operations).unwrap());
+    let (_stop, stopped) = watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        Arc::clone(&crawler).run(stopped, Finish::WhenIdle),
+    )
+    .await
+    .expect("crawl finishes")
+    .unwrap();
+    drop(crawler);
+    indexer.await.unwrap().unwrap();
+    Crawl { index, store }
+}
+
+fn paths(index: &SearchIndex, query: &str, host: &str) -> Vec<String> {
+    let mut paths: Vec<String> = index
+        .search(query, None, 1)
+        .unwrap()
+        .into_iter()
+        .map(|result| {
+            result
+                .url
+                .trim_start_matches(&format!("http://{host}"))
+                .to_string()
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn requested(site: &Site, path: &str) -> usize {
+    site.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _, _)| p == path)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawls_english_pages_within_robots_txt() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+
+    assert_eq!(crawl.index.documents(), 5);
+    assert_eq!(paths(&crawl.index, "glaciers", &host).len(), 2);
+    assert_eq!(paths(&crawl.index, "exhibit", &host), ["/a", "/b"]);
+    let found = crawl.index.search("musée", None, 1).unwrap();
+    assert!(found.is_empty(), "{found:?} requests {:?}", site.requests.lock().unwrap().iter().map(|(p, _, _)| p.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        requested(&site, "private/x"),
+        0,
+        "robots.txt disallows /private"
+    );
+    assert_eq!(requested(&site, "fr"), 1);
+    assert!(
+        site.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, agent, _)| agent.starts_with("gwundernas/"))
+    );
+    let counts = crawl.store.counts().unwrap();
+    assert_eq!(counts.hosts.get("active"), Some(&1));
+    assert_eq!(
+        counts.hosts.len(),
+        1,
+        "the external host is not crawled: {counts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_between_requests_to_a_host() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 3);
+    config.crawl.host_delay_secs = 1.0;
+    crawl(config, &[host.as_str()]).await;
+    let requests = site.requests.lock().unwrap();
+    let pages: Vec<Instant> = requests
+        .iter()
+        .filter(|(path, _, _)| path != "robots.txt")
+        .map(|(_, _, at)| *at)
+        .collect();
+    assert_eq!(pages.len(), 3);
+    assert!(
+        pages
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_millis(950)),
+        "{pages:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stops_at_the_page_limit() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 3), &[host.as_str()]).await;
+    assert_eq!(crawl.index.documents(), 3);
+    assert_eq!(
+        site.requests.lock().unwrap().len(),
+        4,
+        "robots.txt and three pages"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removes_pages_that_disappear() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let first = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(first.index.documents(), 5);
+    let page_a = format!("http://{host}/a");
+    for path in ["", "a", "b", "c", "d"] {
+        first
+            .store
+            .set_url_state(
+                &format!("http://{host}/{path}"),
+                UrlState::Fetched,
+                Some(200),
+                0,
+            )
+            .unwrap();
+    }
+    first.store.postpone_host(&host, 0).unwrap();
+    drop(first);
+    site.gone.store(true, Ordering::Relaxed);
+    let second = crawl(config(data.path(), 50), &[]).await;
+    assert_eq!(second.index.documents(), 4);
+    assert!(
+        !second
+            .index
+            .search("exhibit", None, 1)
+            .unwrap()
+            .iter()
+            .any(|r| r.url == page_a)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn excludes_a_site_in_another_language() {
+    let app = Router::new().route(
+        "/",
+        get(|| async { html("Accueil", &format!("<p>{FRENCH}</p><a href=\"/x\">x</a>")) }),
+    );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(crawl.index.documents(), 0);
+    assert_eq!(
+        crawl.store.counts().unwrap().hosts.get("excluded"),
+        Some(&1)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follows_a_german_alternate_of_a_french_root() {
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                Html(format!(
+                    r#"<html><head><title>Accueil</title><link rel="alternate" hreflang="de" href="/de/"></head>
+                       <body><p>{FRENCH}</p></body></html>"#
+                ))
+            }),
+        )
+        .route("/de/", get(|| async { html("Startseite", &format!("<p>{GERMAN}</p>")) }));
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(paths(&crawl.index, "Gletscher", &host), ["/de/"]);
+    assert_eq!(crawl.index.documents(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backs_off_when_the_root_is_unavailable() {
+    let app = Router::new().route(
+        "/",
+        get(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "120")],
+                "busy",
+            )
+        }),
+    );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    let row = crawl.store.host(&host).unwrap().unwrap();
+    assert_eq!(row.state, HostState::Pending);
+    assert!(row.next_fetch >= now() + 100, "{row:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postpones_a_host_whose_robots_txt_fails() {
+    let requests = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&requests);
+    let app = Router::new().route(
+        "/robots.txt",
+        get(move || {
+            *counter.lock().unwrap() += 1;
+            async {
+                (
+                    [
+                        (header::CONTENT_ENCODING, "gzip"),
+                        (header::CONTENT_TYPE, "text/plain"),
+                    ],
+                    "User-agent: *\nAllow: /\n",
+                )
+            }
+        }),
+    );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(*requests.lock().unwrap(), 1);
+    assert!(crawl.store.host(&host).unwrap().unwrap().next_fetch > now() + 3000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuses_private_addresses() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    config.crawl.allow_private_addresses = false;
+    let crawl = crawl(config, &[host.as_str()]).await;
+    assert!(site.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Excluded
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuses_addresses_of_another_family() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    config.crawl.address_family = AddressFamily::Ipv6;
+    let crawl = crawl(config, &[host.as_str()]).await;
+    assert!(site.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Excluded
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moves_a_redirected_root_to_its_target_host() {
+    let (target, _) = museum_site().await;
+    let port = target.rsplit(':').next().unwrap().to_string();
+    let destination = format!("http://localhost:{port}/");
+    let app = Router::new().route(
+        "/",
+        get(move || async move { Redirect::permanent(&destination) }),
+    );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Excluded
+    );
+    assert_eq!(
+        crawl
+            .store
+            .host(&format!("localhost:{port}"))
+            .unwrap()
+            .unwrap()
+            .state,
+        HostState::Active
+    );
+    assert_eq!(crawl.index.documents(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_the_api_behind_a_token() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    let store = Arc::clone(&crawl.store);
+    let address = serve(router(Api {
+        index: crawl.index,
+        store: crawl.store,
+        token: Some("secret".into()),
+    }))
+    .await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| {
+        client
+            .get(format!("http://{address}{path}"))
+            .bearer_auth("secret")
+    };
+
+    let refused = client
+        .get(format!("http://{address}/search?q=glacier"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let health = client
+        .get(format!("http://{address}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let body: serde_json::Value = get("/search?q=glacier&page=1&lang=all")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first = &body["results"][0];
+    assert!(
+        first["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("http://{host}/"))
+    );
+    assert!(
+        first["title"].is_string() && first["content"].is_string() && first["score"].is_number()
+    );
+    let german: serde_json::Value = get("/search?q=glacier&lang=de")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(german["results"].as_array().unwrap().len(), 0);
+
+    let status: serde_json::Value = get("/status").send().await.unwrap().json().await.unwrap();
+    assert_eq!(status["documents"], 5);
+    assert_eq!(status["hosts"]["active"], 1);
+
+    let added = client
+        .post(format!("http://{address}/sites"))
+        .bearer_auth("secret")
+        .json(&serde_json::json!({"hosts": ["https://docs.example.org/x"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        store.host("docs.example.org").unwrap().unwrap().state,
+        HostState::Pending
+    );
+}
+
+async fn recrawl_now(store: &Store, host: &str, paths: &[&str]) {
+    for path in paths {
+        store
+            .set_url_state(
+                &format!("http://{host}/{path}"),
+                UrlState::Fetched,
+                Some(200),
+                0,
+            )
+            .unwrap();
+    }
+    store.postpone_host(host, 0).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removes_a_redirected_page_that_disappears() {
+    let gone = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&gone);
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                html(
+                    "Home",
+                    &format!(r#"<p>{ENGLISH}</p><a href="/old">old</a>"#),
+                )
+            }),
+        )
+        .route("/old", get(|| async { Redirect::permanent("/new") }))
+        .route(
+            "/new",
+            get(move || {
+                let gone = flag.load(Ordering::Relaxed);
+                async move {
+                    if gone {
+                        StatusCode::NOT_FOUND.into_response()
+                    } else {
+                        html("Moraine", &format!("<p>Moraine. {ENGLISH}</p>"))
+                    }
+                }
+            }),
+        );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let first = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(paths(&first.index, "moraine", &host), ["/new"]);
+    recrawl_now(&first.store, &host, &["", "old"]).await;
+    drop(first);
+    gone.store(true, Ordering::Relaxed);
+    let second = crawl(config(data.path(), 50), &[]).await;
+    assert!(second.index.search("moraine", None, 1).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keeps_a_page_through_a_temporary_server_error() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&failing);
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async { html("Home", &format!(r#"<p>{ENGLISH}</p><a href="/a">a</a>"#)) }),
+        )
+        .route(
+            "/a",
+            get(move || {
+                let failing = flag.load(Ordering::Relaxed);
+                async move {
+                    if failing {
+                        StatusCode::BAD_GATEWAY.into_response()
+                    } else {
+                        html("Drumlin", &format!("<p>Drumlin. {ENGLISH}</p>"))
+                    }
+                }
+            }),
+        );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let first = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(paths(&first.index, "drumlin", &host), ["/a"]);
+    recrawl_now(&first.store, &host, &["a"]).await;
+    drop(first);
+    failing.store(true, Ordering::Relaxed);
+    let second = crawl(config(data.path(), 50), &[]).await;
+    assert_eq!(paths(&second.index, "drumlin", &host), ["/a"]);
+    let due = second
+        .store
+        .due_urls(&host, now() + 2 * 86_400, 10)
+        .unwrap();
+    assert!(due.iter().any(|url| url.url.ends_with("/a")), "{due:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stops_when_the_indexer_stops() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    config.crawl.workers = 8;
+    let config = Arc::new(config);
+    let store = Arc::new(Store::open(&config.state_path()).unwrap());
+    store.add_hosts(std::slice::from_ref(&host)).unwrap();
+    let (operations, received) = mpsc::channel(1);
+    drop(received);
+    let crawler =
+        Arc::new(Crawler::new(Arc::clone(&config), Arc::clone(&store), operations).unwrap());
+    let (_stop, stopped) = watch::channel(false);
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        crawler.run(stopped, Finish::OnStop),
+    )
+    .await
+    .expect("the crawler stops by itself");
+    assert!(
+        result
+            .unwrap_err()
+            .is::<gwundernas::crawl::IndexerStopped>()
+    );
+    assert!(store.host(&host).unwrap().unwrap().next_fetch > now() + 3000);
+}
