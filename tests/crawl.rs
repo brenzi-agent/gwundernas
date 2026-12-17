@@ -646,6 +646,25 @@ async fn removes_a_redirected_page_that_disappears() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn falls_back_to_http_and_forgets_the_https_root() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    config.crawl.schemes = vec![Scheme::Https, Scheme::Http];
+    let crawl = crawl(config, &[host.as_str()]).await;
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Active
+    );
+    assert_eq!(crawl.index.documents(), 5);
+    let kept = crawl.store.due_urls(&host, i64::MAX, 50, 50).unwrap();
+    assert!(
+        kept.iter().all(|url| url.url.starts_with("http://")),
+        "{kept:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn excludes_a_host_whose_root_redirects_where_robots_txt_disallows() {
     let app = Router::new()
         .route(

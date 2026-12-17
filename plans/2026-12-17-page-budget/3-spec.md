@@ -84,7 +84,7 @@ Adding referrers, in one transaction:
 for url in collected, host_key(url) = target:
   if target is Active and (url, source) is not in url_referrers:
     insert (url, source) into url_referrers
-    insert url into urls (target, depth 1, Queued) unless present
+    queue url for target at depth 1
     referrers of url = rows of url in url_referrers
 ```
 
@@ -102,6 +102,7 @@ CREATE TABLE url_referrers (
 ) WITHOUT ROWID;
 DROP INDEX urls_due;
 CREATE INDEX urls_order ON urls (host, depth > 0, referrers DESC, depth, state = 'queued', url);
+DELETE FROM urls WHERE depth = 0 AND state = 'failed' AND next_fetch = 9223372036854775807;
 PRAGMA user_version = 1;
 ```
 
@@ -121,7 +122,8 @@ A new state file is created with the first version's schema and migrated the sam
 | rule | tests |
 |---|---|
 | R1 | `crawl::shares_grow_with_rank_and_fill_the_budget` |
-| R2 | `store::orders_root_then_referrers_then_depth`; `store::records_referrers_of_active_hosts_only`; `store::a_moved_url_keeps_its_referrers`; `crawl` integration: `excludes_a_host_whose_root_redirects_where_robots_txt_disallows`; `crawl` integration: `admits_a_page_that_another_site_links_to`, which also evicts a page |
+| R2 | `store::orders_root_then_referrers_then_depth`; `store::records_referrers_of_active_hosts_only`; `store::a_moved_url_keeps_its_referrers`; `store::queueing_a_url_again_lowers_its_depth`; `crawl` integration: `admits_a_page_that_another_site_links_to`, which also evicts a page |
+| Pending hosts | `crawl` integration: `excludes_a_host_whose_root_redirects_where_robots_txt_disallows`, `falls_back_to_http_and_forgets_the_https_root` |
 | R3 | `store::evicts_fetched_urls_behind_the_share`; `store::keeps_candidates_up_to_four_shares`; `store::schedules_by_admitted_urls_only`; `store::a_requeued_page_keeps_its_place`; `crawl` integration: `stops_at_the_page_budget` |
 | R4 | `store::skipped_urls_take_no_place`; `crawl` integration: `fills_the_place_of_a_skipped_page` |
 | R5 | `store::counts_each_linking_host_once` |

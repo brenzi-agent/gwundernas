@@ -47,6 +47,7 @@ const SECOND_SCHEMA: &str = "ALTER TABLE urls ADD COLUMN referrers INTEGER NOT N
      ) WITHOUT ROWID;
      DROP INDEX urls_due;
      CREATE INDEX urls_order ON urls (host, depth > 0, referrers DESC, depth, state = 'queued', url);
+     DELETE FROM urls WHERE depth = 0 AND state = 'failed' AND next_fetch = 9223372036854775807;
      PRAGMA user_version = 1;";
 
 const QUEUE: &str = "INSERT INTO urls (url, host, depth, state, referrers)
@@ -760,6 +761,16 @@ mod tests {
     }
 
     #[test]
+    fn queueing_a_url_again_lowers_its_depth() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("b", 2), ("deep", 3)]);
+        store
+            .queue_urls("a.org", &["https://a.org/deep".into()], 1)
+            .unwrap();
+        assert_eq!(due(&store, 10), ["", "deep", "b"]);
+    }
+
+    #[test]
     fn a_requeued_page_keeps_its_place() {
         let (_dir, store) = store();
         site(&store, &[("", 0), ("a", 1), ("b", 1)]);
@@ -844,13 +855,15 @@ mod tests {
         let first = Connection::open(&path).unwrap();
         first.execute_batch(FIRST_SCHEMA).unwrap();
         first
-            .execute(
-                "INSERT INTO urls (url, host, depth, state) VALUES ('https://a.org/', 'a.org', 0, 'fetched')",
-                [],
+            .execute_batch(
+                "INSERT INTO urls (url, host, depth, state) VALUES ('https://a.org/', 'a.org', 0, 'fetched');
+                 INSERT INTO urls (url, host, depth, state, next_fetch)
+                   VALUES ('https://b.org/', 'b.org', 0, 'failed', 9223372036854775807);",
             )
             .unwrap();
         drop(first);
         let store = Store::open(&path).unwrap();
+        assert!(!store.has_root("b.org").unwrap());
         assert!(store.has_root("a.org").unwrap());
         let (version, referrers, indexes): (i64, i64, String) = store
             .with(|c| {
@@ -870,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn requeue_revives_a_failed_url() {
+    fn requeue_makes_a_failed_url_due() {
         let (_dir, store) = store();
         store
             .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
