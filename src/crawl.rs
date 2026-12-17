@@ -493,7 +493,7 @@ impl Crawler {
                 return Ok(());
             }
             let root = self.root(host, 0).context("no scheme configured")?;
-            store.queue_urls(host, &[root], 0, crawl.pages_per_host)?;
+            store.queue_urls(host, &[root], 0, crawl.page_budget as u32)?;
         }
         let mut state = row.state;
         let mut links: HashMap<String, u32> = HashMap::new();
@@ -635,7 +635,7 @@ impl Crawler {
                     return stay(HostState::Excluded);
                 };
                 store.set_host_state(host, HostState::Active)?;
-                store.queue_urls(host, &[alternate.to_string()], 0, crawl.pages_per_host)?;
+                store.queue_urls(host, &[alternate.to_string()], 0, crawl.page_budget as u32)?;
                 return stay(HostState::Active);
             }
             (state, _) => state,
@@ -649,7 +649,7 @@ impl Crawler {
             }
         }
         if due.depth < crawl.max_depth {
-            store.queue_urls(host, &same_host, due.depth + 1, crawl.pages_per_host)?;
+            store.queue_urls(host, &same_host, due.depth + 1, crawl.page_budget as u32)?;
         }
         let canonical = parsed
             .canonical
@@ -660,7 +660,7 @@ impl Crawler {
                 host,
                 &[canonical.to_string()],
                 due.depth,
-                crawl.pages_per_host,
+                crawl.page_budget as u32,
             )?;
         }
         let Some(language) = language.filter(|_| !parsed.noindex && canonical.is_none()) else {

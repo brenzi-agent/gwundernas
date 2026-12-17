@@ -105,7 +105,7 @@ async fn museum(
             ),
             _ => room(&path),
         },
-        "b" | "c" | "d" | "private/x" => room(&path),
+        "b" | "c" | "d" | "e" | "private/x" => room(&path),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -136,14 +136,14 @@ async fn museum_site() -> (String, Shared) {
     (serve(app).await, site)
 }
 
-fn config(data_dir: &std::path::Path, pages_per_host: u32) -> Config {
+fn config(data_dir: &std::path::Path, page_budget: u64) -> Config {
     let mut config = Config {
         data_dir: data_dir.to_path_buf(),
         ..Config::default()
     };
     config.crawl.workers = 2;
     config.crawl.host_delay_secs = 0.0;
-    config.crawl.pages_per_host = pages_per_host;
+    config.crawl.page_budget = page_budget;
     config.crawl.schemes = vec![Scheme::Http];
     config.crawl.timeout_secs = 5;
     config.crawl.allow_private_addresses = true;
@@ -285,7 +285,7 @@ async fn waits_between_requests_to_a_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stops_at_the_page_limit() {
+async fn stops_at_the_page_budget() {
     let (host, site) = museum_site().await;
     let data = tempfile::tempdir().unwrap();
     let crawl = crawl(config(data.path(), 3), &[host.as_str()]).await;
@@ -295,6 +295,40 @@ async fn stops_at_the_page_limit() {
         4,
         "robots.txt and three pages"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fills_the_place_of_a_skipped_page() {
+    let (host, site) = museum_site().await;
+    change(&site, "hidden");
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 3), &[host.as_str()]).await;
+    assert_eq!(paths(&crawl.index, "exhibit", &host), ["/b", "/c"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admits_a_page_that_another_site_links_to() {
+    let (museum, _) = museum_site().await;
+    let room = format!("http://{museum}/e");
+    let guide = serve(Router::new().route(
+        "/",
+        get(move || {
+            let room = room.clone();
+            async move {
+                html(
+                    "Guide",
+                    &format!(r#"<p>{ENGLISH}</p><a href="{room}">room e</a>"#),
+                )
+            }
+        }),
+    ))
+    .await;
+    let data = tempfile::tempdir().unwrap();
+    let first = crawl(config(data.path(), 6), &[museum.as_str(), guide.as_str()]).await;
+    first.store.postpone_host(&museum, 0).unwrap();
+    drop(first);
+    let second = crawl(config(data.path(), 6), &[]).await;
+    assert_eq!(paths(&second.index, "exhibit", &museum), ["/a", "/e"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
