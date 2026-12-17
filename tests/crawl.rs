@@ -303,6 +303,7 @@ async fn fills_the_place_of_a_skipped_page() {
     change(&site, "hidden");
     let data = tempfile::tempdir().unwrap();
     let crawl = crawl(config(data.path(), 3), &[host.as_str()]).await;
+    assert_eq!(crawl.index.documents(), 3);
     assert_eq!(paths(&crawl.index, "exhibit", &host), ["/b", "/c"]);
 }
 
@@ -328,6 +329,11 @@ async fn admits_a_page_that_another_site_links_to() {
     first.store.postpone_host(&museum, 0).unwrap();
     drop(first);
     let second = crawl(config(data.path(), 6), &[]).await;
+    assert_eq!(
+        second.index.documents(),
+        4,
+        "three pages of the museum and the guide"
+    );
     assert_eq!(paths(&second.index, "exhibit", &museum), ["/a", "/e"]);
 }
 
@@ -666,7 +672,7 @@ async fn keeps_a_page_through_a_temporary_server_error() {
     assert_eq!(paths(&second.index, "drumlin", &host), ["/a"]);
     let due = second
         .store
-        .due_urls(&host, now() + 2 * 86_400, 10)
+        .due_urls(&host, now() + 2 * 86_400, 50, 10)
         .unwrap();
     assert!(due.iter().any(|url| url.url.ends_with("/a")), "{due:?}");
 }
