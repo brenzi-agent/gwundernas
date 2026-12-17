@@ -34,7 +34,7 @@ const MAX_REDIRECTS: usize = 5;
 const ROBOT_NAME: &str = "gwundernas";
 const TURNS_KEPT: usize = 10_000;
 const WEIGHTS_MAX_AGE: Duration = Duration::from_secs(600);
-const CANDIDATES_PER_PAGE: u32 = 4;
+const URLS_KEPT_PER_SHARED_PAGE: u32 = 4;
 
 #[derive(Default)]
 pub struct Stats {
@@ -107,13 +107,7 @@ pub struct Crawler {
     pub fetcher: Arc<Fetcher>,
     index: mpsc::Sender<IndexOp>,
     schedule: Mutex<Schedule>,
-    weights: Mutex<Weights>,
-}
-
-#[derive(Default)]
-struct Weights {
-    total: f64,
-    measured: Option<Instant>,
+    total_weight: Mutex<Option<(f64, Instant)>>,
 }
 
 #[derive(Default)]
@@ -306,11 +300,11 @@ fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-pub fn weight(rank: f32) -> f64 {
+fn weight(rank: f32) -> f64 {
     10f64.powf((1.0 - 1.0 / f64::from(rank)) / 2.0)
 }
 
-pub fn share(page_budget: u64, rank: f32, total: f64) -> u32 {
+fn share(page_budget: u64, rank: f32, total: f64) -> u32 {
     let weight = weight(rank);
     ((page_budget as f64 * weight / total.max(weight)) as u32).max(1)
 }
@@ -347,7 +341,7 @@ impl Crawler {
             store,
             index,
             schedule: Mutex::new(Schedule::default()),
-            weights: Mutex::default(),
+            total_weight: Mutex::default(),
         })
     }
 
@@ -469,6 +463,7 @@ impl Crawler {
 
     async fn exclude(&self, host: &str) -> anyhow::Result<()> {
         self.store.set_host_state(host, HostState::Excluded)?;
+        self.store.prune(host, 0)?;
         self.send(IndexOp::DeleteHost(host.to_string())).await
     }
 
@@ -512,8 +507,8 @@ impl Crawler {
             }
         };
         let delay = self.fetcher.delay(&robot);
-        let pages = self.pages(row.rank)?;
-        for url in store.evict(host, pages)? {
+        let share = self.host_share(row.rank)?;
+        for url in store.evict(host, share)? {
             self.send(IndexOp::Delete(url)).await?;
         }
         if !store.has_root(host)? {
@@ -528,7 +523,10 @@ impl Crawler {
         let mut outlinks = Outlinks::default();
         let mut earliest = now() + seconds(delay);
         let mut stop = stop.clone();
-        for due in store.due_urls(host, now(), pages, crawl.session_pages)? {
+        for due in store.due_urls(host, now(), share, crawl.session_pages)? {
+            if state == HostState::Pending && due.depth > 0 {
+                break;
+            }
             if !robot.allowed(&due.url) {
                 self.skip(&due, None, None).await?;
                 continue;
@@ -561,29 +559,30 @@ impl Crawler {
         }
         store.add_host_links(host, &outlinks.hosts)?;
         store.add_referrers(host, &outlinks.urls)?;
-        store.prune(host, pages.saturating_mul(CANDIDATES_PER_PAGE))?;
+        store.prune(host, share.saturating_mul(URLS_KEPT_PER_SHARED_PAGE))?;
         store.schedule_host(
             host,
             earliest.max(now() + next_visit_secs(delay)),
             now() + crawl.recrawl_secs(),
-            pages,
+            share,
         )?;
         Ok(())
     }
 
-    fn pages(&self, rank: f32) -> anyhow::Result<u32> {
-        let mut weights = self
-            .weights
+    fn host_share(&self, rank: f32) -> anyhow::Result<u32> {
+        let mut measured = self
+            .total_weight
             .lock()
-            .map_err(|_| anyhow::anyhow!("weights lock poisoned"))?;
-        if weights
-            .measured
-            .is_none_or(|measured| measured.elapsed() >= WEIGHTS_MAX_AGE)
-        {
-            weights.total = self.store.ranks()?.into_iter().map(weight).sum();
-            weights.measured = Some(Instant::now());
-        }
-        Ok(share(self.config.crawl.page_budget, rank, weights.total))
+            .map_err(|_| anyhow::anyhow!("total weight lock poisoned"))?;
+        let total = match *measured {
+            Some((total, at)) if at.elapsed() < WEIGHTS_MAX_AGE => total,
+            _ => {
+                let total = self.store.ranks()?.into_iter().map(weight).sum();
+                *measured = Some((total, Instant::now()));
+                total
+            }
+        };
+        Ok(share(self.config.crawl.page_budget, rank, total))
     }
 
     async fn skip(
@@ -664,6 +663,11 @@ impl Crawler {
             }
             return stay(state);
         }
+        if url.as_str() != due.url {
+            store.move_url(host, &due.url, url.as_str(), due.depth)?;
+            self.skip(due, Some(status), None).await?;
+            return stay(state);
+        }
         let parsed = self.fetcher.parse(html, &url, robots_header).await?;
         let language = parsed.language();
         let state = match (state, language) {
@@ -706,7 +710,7 @@ impl Crawler {
             .as_ref()
             .filter(|canonical| *canonical != &url && host_key(canonical).as_deref() == Some(host));
         if let Some(canonical) = canonical {
-            store.queue_urls(host, &[canonical.to_string()], due.depth)?;
+            store.move_url(host, &due.url, canonical.as_str(), due.depth)?;
         }
         let Some(language) = language.filter(|_| !parsed.noindex && canonical.is_none()) else {
             self.skip(due, Some(status), Some(&url)).await?;
@@ -754,7 +758,7 @@ impl Crawler {
                 back_off: None,
             });
         }
-        store.set_url_state(&due.url, UrlState::Failed, None, i64::MAX)?;
+        store.set_url_state(&due.url, UrlState::Skipped, None, i64::MAX)?;
         let schemes = &self.config.crawl.schemes;
         let current = schemes
             .iter()

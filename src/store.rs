@@ -39,19 +39,26 @@ const FIRST_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS hosts (
        PRIMARY KEY (source, target)
      );";
 
-const REFERRERS: &str = "ALTER TABLE urls ADD COLUMN referrers INTEGER NOT NULL DEFAULT 0;
+const SECOND_SCHEMA: &str = "ALTER TABLE urls ADD COLUMN referrers INTEGER NOT NULL DEFAULT 0;
      CREATE TABLE url_referrers (
        url TEXT NOT NULL,
        source TEXT NOT NULL,
        PRIMARY KEY (url, source)
      ) WITHOUT ROWID;
      DROP INDEX urls_due;
-     CREATE INDEX urls_order ON urls (host, depth > 0, referrers DESC, depth, url);
+     CREATE INDEX urls_order ON urls (host, depth > 0, referrers DESC, depth, state = 'queued', url);
      PRAGMA user_version = 1;";
+
+const QUEUE: &str = "INSERT INTO urls (url, host, depth, state, referrers)
+     VALUES (?1, ?2, ?3, 'queued', (SELECT count(*) FROM url_referrers WHERE url = ?1))
+     ON CONFLICT (url) DO UPDATE SET
+       depth = min(depth, excluded.depth),
+       referrers = excluded.referrers
+     WHERE excluded.depth < depth OR excluded.referrers != referrers";
 
 macro_rules! url_order {
     () => {
-        "depth > 0, referrers DESC, depth, url"
+        "depth > 0, referrers DESC, depth, state = 'queued', url"
     };
 }
 
@@ -166,13 +173,15 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version == 0 {
-            let transaction = connection.transaction()?;
             transaction.execute_batch(FIRST_SCHEMA)?;
-            transaction.execute_batch(REFERRERS)?;
-            transaction.commit()?;
+            transaction.execute_batch(SECOND_SCHEMA)?;
         }
+        transaction.commit()?;
         Ok(Store {
             connection: Mutex::new(connection),
             reader: Mutex::new(read_only(path)?),
@@ -359,7 +368,7 @@ impl Store {
         })
     }
 
-    pub fn evict(&self, host: &str, pages: u32) -> anyhow::Result<Vec<String>> {
+    pub fn evict(&self, host: &str, share: u32) -> anyhow::Result<Vec<String>> {
         self.with(|c| {
             let mut update = c.prepare_cached(concat!(
                 "UPDATE urls SET state = 'queued', status = NULL, next_fetch = 0
@@ -369,7 +378,7 @@ impl Store {
                  AND state IN ('fetched', 'failed')
                  RETURNING url"
             ))?;
-            let rows = update.query_map(params![host, pages], |row| row.get(0))?;
+            let rows = update.query_map(params![host, share], |row| row.get(0))?;
             rows.collect()
         })
     }
@@ -378,7 +387,7 @@ impl Store {
         &self,
         host: &str,
         now: i64,
-        pages: u32,
+        share: u32,
         limit: u32,
     ) -> anyhow::Result<Vec<DueUrl>> {
         self.with(|c| {
@@ -386,12 +395,12 @@ impl Store {
                 "SELECT url, depth FROM (",
                 urls_in_order!(),
                 " LIMIT ?3)
-                 WHERE state IN ('queued', 'fetched', 'failed') AND next_fetch <= ?2
+                 WHERE next_fetch <= ?2
                  ORDER BY ",
                 url_order!(),
                 " LIMIT ?4"
             ))?;
-            let rows = select.query_map(params![host, now, pages, limit], |row| {
+            let rows = select.query_map(params![host, now, share, limit], |row| {
                 Ok(DueUrl {
                     url: row.get(0)?,
                     depth: row.get(1)?,
@@ -417,20 +426,29 @@ impl Store {
         })
     }
 
-    pub fn queue_urls(&self, host: &str, urls: &[String], depth: u32) -> anyhow::Result<usize> {
+    pub fn queue_urls(&self, host: &str, urls: &[String], depth: u32) -> anyhow::Result<()> {
         self.with(|c| {
             let transaction = c.transaction()?;
-            let mut queued = 0;
             {
-                let mut insert = transaction.prepare_cached(
-                    "INSERT OR IGNORE INTO urls (url, host, depth, state) VALUES (?1, ?2, ?3, 'queued')",
-                )?;
+                let mut queue = transaction.prepare_cached(QUEUE)?;
                 for url in urls {
-                    queued += insert.execute(params![url, host, depth])?;
+                    queue.execute(params![url, host, depth])?;
                 }
             }
-            transaction.commit()?;
-            Ok(queued)
+            transaction.commit()
+        })
+    }
+
+    pub fn move_url(&self, host: &str, from: &str, to: &str, depth: u32) -> anyhow::Result<()> {
+        self.with(|c| {
+            let transaction = c.transaction()?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO url_referrers (url, source)
+                 SELECT ?2, source FROM url_referrers WHERE url = ?1",
+                params![from, to],
+            )?;
+            transaction.execute(QUEUE, params![to, host, depth])?;
+            transaction.commit()
         })
     }
 
@@ -450,14 +468,10 @@ impl Store {
                      SELECT ?1, ?2 WHERE EXISTS
                        (SELECT 1 FROM hosts WHERE host = ?3 AND state != 'excluded')",
                 )?;
-                let mut count = transaction.prepare_cached(
-                    "INSERT INTO urls (url, host, depth, state, referrers)
-                     VALUES (?1, ?2, 1, 'queued', (SELECT count(*) FROM url_referrers WHERE url = ?1))
-                     ON CONFLICT (url) DO UPDATE SET referrers = excluded.referrers",
-                )?;
+                let mut queue = transaction.prepare_cached(QUEUE)?;
                 for (url, host) in hosts_by_url {
                     if refer.execute(params![url, source, host])? > 0 {
-                        count.execute(params![url, host])?;
+                        queue.execute(params![url, host, 1])?;
                     }
                 }
             }
@@ -503,7 +517,7 @@ impl Store {
         host: &str,
         earliest: i64,
         idle: i64,
-        pages: u32,
+        share: u32,
     ) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
@@ -511,12 +525,11 @@ impl Store {
                     "UPDATE hosts SET next_fetch = max(?2, coalesce(
                        (SELECT min(next_fetch) FROM (",
                     urls_in_order!(),
-                    " LIMIT ?4)
-                        WHERE state IN ('queued', 'fetched', 'failed')),
+                    " LIMIT ?4)),
                        ?3))
                      WHERE host = ?1"
                 ),
-                params![host, earliest, idle, pages],
+                params![host, earliest, idle, share],
             )
             .map(drop)
         })
@@ -628,7 +641,7 @@ mod tests {
             (row.state, row.rank, row.next_fetch),
             (HostState::Pending, ADDED_RANK, 0)
         );
-        assert!(!store.has_root("a.org").unwrap());
+        assert!(store.counts().unwrap().urls.is_empty());
     }
 
     #[test]
@@ -721,8 +734,40 @@ mod tests {
                 &HashMap::from([("https://d.org/".to_string(), "d.org".to_string())]),
             )
             .unwrap();
-        assert!(!store.has_root("d.org").unwrap());
         assert_eq!(store.counts().unwrap().urls.get("queued"), Some(&3));
+    }
+
+    #[test]
+    fn a_root_linked_before_its_first_session_stays_the_root() {
+        let (_dir, store) = store();
+        site(&store, &[]);
+        refer(&store, "b.org", "");
+        assert!(!store.has_root("a.org").unwrap());
+        store
+            .queue_urls("a.org", &["https://a.org/".into()], 0)
+            .unwrap();
+        assert!(store.has_root("a.org").unwrap());
+        assert_eq!(
+            store.due_urls("a.org", 0, 1, 10).unwrap(),
+            [DueUrl {
+                url: "https://a.org/".into(),
+                depth: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_moved_url_keeps_its_referrers() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("old", 2)]);
+        refer(&store, "b.org", "old");
+        store
+            .move_url("a.org", "https://a.org/old", "https://a.org/new", 2)
+            .unwrap();
+        store
+            .set_url_state("https://a.org/old", UrlState::Skipped, Some(301), 0)
+            .unwrap();
+        assert_eq!(due(&store, 2), ["", "new"]);
     }
 
     #[test]
@@ -754,8 +799,12 @@ mod tests {
             .set_url_state("https://a.org/d", UrlState::Fetched, Some(200), 99)
             .unwrap();
         store.prune("a.org", 2).unwrap();
-        assert_eq!(due(&store, 10), ["", "a"]);
-        assert_eq!(store.counts().unwrap().urls.get("fetched"), Some(&1));
+        let urls = store.counts().unwrap().urls;
+        assert_eq!(
+            (urls.get("queued"), urls.get("fetched")),
+            (Some(&1), Some(&1))
+        );
+        assert_eq!(due(&store, 10), [""]);
     }
 
     #[test]

@@ -29,18 +29,22 @@ total        = sum of weight(rank) over the hosts that are not Excluded,
 Order of a host's URLs that are not Skipped:
 
 ```
-depth > 0, referrers descending, depth, url
+depth > 0, referrers descending, depth, state = Queued, url
 ```
 
-`referrers` is the number of other hosts with a fetched page that links to the URL. The first `pages(rank)` URLs of the order are admitted; the first `4 * pages(rank)` are kept.
+`referrers` is the number of other hosts whose fetched pages have linked to the URL since it was first linked, skipped pages included; a URL that replaces another, as its canonical URL or its same-host redirect target, receives the other's referring hosts too. Among URLs of equal referrers and depth, fetched ones stay ahead of queued ones, so that a newly found link evicts no page of equal rank. The first `pages(rank)` URLs of the order are admitted; the first `4 * pages(rank)` are kept. A URL that moves into the admitted set of an idle host is fetched at that host's next session, within one recrawl period.
+
+Queueing a URL that is present lowers its depth to the smaller one and refreshes its referrers.
 
 URL states, changed rows only:
 
 | state | event | next state |
 |---|---|---|
 | Fetched, Failed | behind the host's first `pages` URLs at the start of a session | Queued, `status` NULL, `next_fetch = 0`; `Delete` to the index |
-| Queued | behind the host's first `4 * pages` URLs at the end of a session | row deleted |
+| Queued | behind the host's first `4 * pages` URLs at the end of a session, or the host is Excluded | row deleted |
 | (none) | a fetched page of another host links to it, and its host is in `hosts` and not Excluded | Queued, depth 1 |
+| Queued | the root of a Pending host fails with every scheme of a session, or with one scheme while another is left | Skipped; the next scheme's root or, after the failure count, the first scheme's root Queued |
+| Queued, Fetched, Failed | the response comes from another URL of the same host | Skipped; `Delete` of the URL; the final URL Queued at the same depth, with the referring hosts of the URL |
 
 Crawl session of one worker, changed lines marked `*`:
 
@@ -54,6 +58,7 @@ loop:
 * evict the Fetched and Failed URLs of host behind its first pages URLs
 * if host has no URL of depth 0: queue root of the first scheme
 * for up to session_pages of the host's first pages URLs, Queued, Fetched or Failed, next_fetch <= now, in order:
+*   if the host is Pending and the URL's depth > 0: end the loop
     if robots disallows url: Skipped; continue
     turn = the host's turn
     turn more than delay away: next session at the turn; end the session
@@ -84,7 +89,7 @@ for url in collected, host_key(url) = target:
 
 ## 5. Database
 
-Migration at `Store::open`, by `PRAGMA user_version`:
+Migration at `Store::open`, by `PRAGMA user_version` read inside an immediate transaction, so that a second process waits for the first:
 
 ```sql
 -- user_version 0 → 1
@@ -95,7 +100,7 @@ CREATE TABLE url_referrers (
   PRIMARY KEY (url, source)
 ) WITHOUT ROWID;
 DROP INDEX urls_due;
-CREATE INDEX urls_order ON urls (host, depth > 0, referrers DESC, depth, url);
+CREATE INDEX urls_order ON urls (host, depth > 0, referrers DESC, depth, state = 'queued', url);
 PRAGMA user_version = 1;
 ```
 
@@ -106,8 +111,8 @@ A new state file is created with the first version's schema and migrated the sam
 | module | change |
 |---|---|
 | `config.rs` | `page_budget` replaces `pages_per_host` |
-| `store.rs` | migration; `ranks` of hosts not Excluded through the read-only connection; `evict`, `due_urls`, `prune`, `schedule_host` over the order and a number of pages; `queue_urls` without a limit; `has_root`; `add_referrers` |
-| `crawl.rs` | `weight`, the measured total and `pages`; session as in section 2; links to other hosts collected as URLs |
+| `store.rs` | migration; `ranks` of hosts not Excluded through the read-only connection; `evict`, `due_urls`, `prune`, `schedule_host` over the order and a share; `queue_urls` without a limit, lowering depths; `move_url`; `has_root`; `add_referrers` |
+| `crawl.rs` | `weight`, the measured total and `share`; session as in section 2; links to other hosts collected as URLs; same-host redirects and canonical URLs moved; failed scheme roots Skipped; Queued URLs of an Excluded host deleted |
 | `README.md`, `gwundernas.example.toml` | `page_budget` and the crawler's description |
 
 ## 7. Tests
@@ -115,7 +120,7 @@ A new state file is created with the first version's schema and migrated the sam
 | rule | tests |
 |---|---|
 | R1 | `crawl::shares_grow_with_rank_and_fill_the_budget` |
-| R2 | `store::orders_root_then_referrers_then_depth`; `crawl` integration: `admits_a_page_that_another_site_links_to` |
+| R2 | `store::orders_root_then_referrers_then_depth`; `store::a_root_linked_before_its_first_session_stays_the_root`; `store::a_moved_url_keeps_its_referrers`; `crawl` integration: `admits_a_page_that_another_site_links_to`, which also evicts a page |
 | R3 | `store::evicts_fetched_urls_behind_the_share`; `store::keeps_candidates_up_to_four_shares`; `store::schedules_by_admitted_urls_only`; `crawl` integration: `stops_at_the_page_budget` |
 | R4 | `store::skipped_urls_take_no_place`; `crawl` integration: `fills_the_place_of_a_skipped_page` |
 | R5 | `store::counts_each_linking_host_once` |
@@ -124,4 +129,4 @@ A new state file is created with the first version's schema and migrated the sam
 ## 8. Order of work
 
 1. gwundernas: this change.
-2. chesa-ansible: `gwundernas_commit` of its merge, and `page_budget` in place of `pages_per_host`: 30,000,000 for 64 workers, from the measured 12 pages a second over 30 days.
+2. chesa-ansible: `gwundernas_commit` of its merge, and `page_budget` in place of `pages_per_host`: 20,000,000 for 64 workers, from the measured 687,000 indexed pages a day over 30 days.

@@ -43,7 +43,7 @@ enum IndexOp { Put(Document), Delete(String), DeleteHost(String) }
 struct SearchResult { url: String, title: String, content: String, score: f32 }
 ```
 
-A host is its lower-case name, with `:port` when the URL names a port. Politeness, page budget and state are kept per host.
+A host is its lower-case name, with `:port` when the URL names a port. Politeness and state are kept per host; the page budget is shared by all hosts (plans/2026-12-17-page-budget).
 
 `rank` of a seed host: `1 / (1 + log10(position))`, with `position` its harmonic centrality position in the Common Crawl host ranks file. An added host has rank 0.5 or its seed rank, whichever is higher. A discovered host, the target of a root redirect, has the rank of the redirecting host.
 
@@ -80,7 +80,7 @@ URL:
 | Queued | network error, or 5xx other than 503 | Failed, retried after 1 day; the index keeps the page |
 | Fetched, Failed | `next_fetch <= now` | fetched again |
 
-A host's next session is at the earliest `next_fetch` of its Queued, Fetched and Failed URLs, at least `delay` after the session's last request; without such URLs, at `now + recrawl_days`.
+A host's next session is at the earliest `next_fetch` of its admitted URLs (plans/2026-12-17-page-budget), at least `delay` after the session's last request; without such URLs, at `now + recrawl_days`.
 
 Crawl session of one worker:
 
@@ -90,8 +90,8 @@ loop:
   claim host
   robots = cached robots.txt of host, refreshed after 24 h
   delay = max(config.host_delay, robots crawl-delay capped at 60 s)
-  if host has no URL: queue root of the first scheme
-  for up to session_pages URLs of host, lowest depth first, next_fetch <= now:
+  if host has no URL of depth 0: queue root of the first scheme
+  for up to session_pages admitted URLs of host, in the order of plans/2026-12-17-page-budget, next_fetch <= now:
     if robots disallows url: Skipped; continue
     turn = the host's turn
     turn more than delay away: next session at the turn; end the session
@@ -179,7 +179,7 @@ CREATE TABLE urls (
   status INTEGER,
   next_fetch INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX urls_due ON urls (host, state, depth);
+CREATE INDEX urls_due ON urls (host, state, depth); -- replaced by urls_order, plans/2026-12-17-page-budget
 
 CREATE TABLE host_links (
   source TEXT NOT NULL,

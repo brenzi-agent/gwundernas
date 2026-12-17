@@ -311,30 +311,36 @@ async fn fills_the_place_of_a_skipped_page() {
 async fn admits_a_page_that_another_site_links_to() {
     let (museum, _) = museum_site().await;
     let room = format!("http://{museum}/e");
+    let linking = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&linking);
     let guide = serve(Router::new().route(
         "/",
         get(move || {
-            let room = room.clone();
-            async move {
-                html(
-                    "Guide",
-                    &format!(r#"<p>{ENGLISH}</p><a href="{room}">room e</a>"#),
-                )
-            }
+            let link = if flag.load(Ordering::Relaxed) {
+                format!(r#"<a href="{room}">room e</a>"#)
+            } else {
+                String::new()
+            };
+            async move { html("Guide", &format!("<p>{ENGLISH}</p>{link}")) }
         }),
     ))
     .await;
     let data = tempfile::tempdir().unwrap();
     let first = crawl(config(data.path(), 6), &[museum.as_str(), guide.as_str()]).await;
-    first.store.postpone_host(&museum, 0).unwrap();
+    assert_eq!(paths(&first.index, "exhibit", &museum), ["/a", "/b"]);
+    linking.store(true, Ordering::Relaxed);
+    recrawl_now(&first.store, &guide, &[""]).await;
     drop(first);
     let second = crawl(config(data.path(), 6), &[]).await;
+    second.store.postpone_host(&museum, 0).unwrap();
+    drop(second);
+    let third = crawl(config(data.path(), 6), &[]).await;
+    assert_eq!(paths(&third.index, "exhibit", &museum), ["/a", "/e"]);
     assert_eq!(
-        second.index.documents(),
+        third.index.documents(),
         4,
         "three pages of the museum and the guide"
     );
-    assert_eq!(paths(&second.index, "exhibit", &museum), ["/a", "/e"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
