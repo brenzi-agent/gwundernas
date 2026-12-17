@@ -466,7 +466,7 @@ impl Store {
                 let mut refer = transaction.prepare_cached(
                     "INSERT OR IGNORE INTO url_referrers (url, source)
                      SELECT ?1, ?2 WHERE EXISTS
-                       (SELECT 1 FROM hosts WHERE host = ?3 AND state != 'excluded')",
+                       (SELECT 1 FROM hosts WHERE host = ?3 AND state = 'active')",
                 )?;
                 let mut queue = transaction.prepare_cached(QUEUE)?;
                 for (url, host) in hosts_by_url {
@@ -489,10 +489,19 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "INSERT INTO urls (url, host, depth, state, next_fetch) VALUES (?1, ?2, ?3, 'queued', ?4)
-                 ON CONFLICT (url) DO UPDATE SET state = 'queued', next_fetch = ?4",
+                 ON CONFLICT (url) DO UPDATE SET
+                   state = CASE WHEN state IN ('fetched', 'failed') THEN state ELSE 'queued' END,
+                   next_fetch = ?4",
                 params![url, host, depth, next_fetch],
             )
             .map(drop)
+        })
+    }
+
+    pub fn forget_url(&self, url: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM urls WHERE url = ?1", params![url])
+                .map(drop)
         })
     }
 
@@ -676,6 +685,7 @@ mod tests {
                 Source::Seed,
             )
             .unwrap();
+        store.set_host_state("a.org", HostState::Active).unwrap();
         for (path, depth) in paths {
             store
                 .queue_urls("a.org", &[format!("https://a.org/{path}")], *depth)
@@ -738,22 +748,29 @@ mod tests {
     }
 
     #[test]
-    fn a_root_linked_before_its_first_session_stays_the_root() {
+    fn records_referrers_of_active_hosts_only() {
         let (_dir, store) = store();
-        site(&store, &[]);
-        refer(&store, "b.org", "");
-        assert!(!store.has_root("a.org").unwrap());
+        site(&store, &[("", 0)]);
+        store.set_host_state("a.org", HostState::Pending).unwrap();
+        refer(&store, "b.org", "a");
+        assert_eq!(due(&store, 10), [""]);
+        store.set_host_state("a.org", HostState::Active).unwrap();
+        refer(&store, "b.org", "a");
+        assert_eq!(due(&store, 10), ["", "a"]);
+    }
+
+    #[test]
+    fn a_requeued_page_keeps_its_place() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("b", 1)]);
         store
-            .queue_urls("a.org", &["https://a.org/".into()], 0)
+            .set_url_state("https://a.org/b", UrlState::Fetched, Some(200), 99)
             .unwrap();
-        assert!(store.has_root("a.org").unwrap());
-        assert_eq!(
-            store.due_urls("a.org", 0, 1, 10).unwrap(),
-            [DueUrl {
-                url: "https://a.org/".into(),
-                depth: 0
-            }]
-        );
+        store
+            .requeue_url("https://a.org/b", "a.org", 1, 50)
+            .unwrap();
+        assert!(store.evict("a.org", 2).unwrap().is_empty());
+        assert_eq!(due(&store, 2), [""]);
     }
 
     #[test]

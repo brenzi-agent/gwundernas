@@ -638,11 +638,38 @@ async fn removes_a_redirected_page_that_disappears() {
     let data = tempfile::tempdir().unwrap();
     let first = crawl(config(data.path(), 50), &[host.as_str()]).await;
     assert_eq!(paths(&first.index, "moraine", &host), ["/new"]);
-    recrawl_now(&first.store, &host, &["", "old"]).await;
+    recrawl_now(&first.store, &host, &["", "new"]).await;
     drop(first);
     gone.store(true, Ordering::Relaxed);
     let second = crawl(config(data.path(), 50), &[]).await;
     assert!(second.index.search("moraine", None, 1).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn excludes_a_host_whose_root_redirects_where_robots_txt_disallows() {
+    let app = Router::new()
+        .route(
+            "/robots.txt",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    "User-agent: *\nDisallow: /private\n",
+                )
+            }),
+        )
+        .route("/", get(|| async { Redirect::permanent("/private/") }))
+        .route(
+            "/private/",
+            get(|| async { html("Members", &format!("<p>{ENGLISH}</p>")) }),
+        );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Excluded
+    );
+    assert_eq!(crawl.index.documents(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

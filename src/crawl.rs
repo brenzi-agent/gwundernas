@@ -524,10 +524,11 @@ impl Crawler {
         let mut earliest = now() + seconds(delay);
         let mut stop = stop.clone();
         for due in store.due_urls(host, now(), share, crawl.session_pages)? {
-            if state == HostState::Pending && due.depth > 0 {
-                break;
-            }
             if !robot.allowed(&due.url) {
+                if state == HostState::Pending {
+                    self.exclude(host).await?;
+                    return Ok(());
+                }
                 self.skip(&due, None, None).await?;
                 continue;
             }
@@ -758,7 +759,7 @@ impl Crawler {
                 back_off: None,
             });
         }
-        store.set_url_state(&due.url, UrlState::Skipped, None, i64::MAX)?;
+        store.forget_url(&due.url)?;
         let schemes = &self.config.crawl.schemes;
         let current = schemes
             .iter()
